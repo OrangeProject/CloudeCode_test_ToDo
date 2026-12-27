@@ -177,6 +177,31 @@ svg {
   border-top: 1px solid var(--border);
 }
 
+/* サーバーへの保存状態 */
+.sync-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sync-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex-shrink: 0;
+}
+
+.sync-status[data-state="ok"]::before { background: var(--ok); }
+.sync-status[data-state="saving"]::before { background: var(--warn); }
+.sync-status[data-state="error"] { color: var(--danger); font-weight: 600; }
+.sync-status[data-state="error"]::before { background: var(--danger); }
+
 .side-btn {
   display: flex;
   align-items: center;

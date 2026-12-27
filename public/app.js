@@ -1,8 +1,10 @@
 "use strict";
 
-// ToDoリスト：データはブラウザの localStorage に保存されます
-const STORAGE_KEY = "my-todo-list";
+// ToDoリスト：タスクはサーバー（PHP + PostgreSQL）に保存し、表示の設定はブラウザ（localStorage）に保存する
+// APIの場所は、このスクリプトと同じフォルダーの api.php（テスト用の /__test/ から読み込むとテスト用DBになる）
+const API_URL = new URL("api.php", document.currentScript.src).href;
 const PREFS_KEY = "my-todo-prefs";
+const RETRY_MS = 10 * 1000;
 
 // 優先度は「高」(1) と「設定なし」(4) の2択。以前の「中」(2) は高、「低」(3) は設定なしとして読み込む
 const PRIORITY_HIGH = 1;
@@ -42,45 +44,140 @@ const toastMsg = $("toast-msg");
 const toastUndo = $("toast-undo");
 const themeLabel = $("theme-label");
 const importInput = $("import-input");
+const syncEl = $("sync-status");
 
-let todos = loadTodos();
+let todos = [];
 let prefs = loadPrefs();
 let search = "";
 let editingId = null;
 let toastTimer = null;
 
-/* ===== 保存と読み込み ===== */
+let loadState = "loading"; // loading（読み込み中）/ ok / error（最初の読み込みに失敗）
+let synced = new Map(); // サーバーに保存済みの内容（id → JSON文字列）。差分だけを送るために使う
+let syncing = null; // 送信中の Promise
+let dirty = false; // まだ送っていない変更があるか
+let retryTimer = null;
+let syncStatus = "loading";
 
-// 以前の形式（text のみ、優先度なし）のデータも読み込めるように変換する
+/* ===== データの読み替え ===== */
+
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+// サーバー側のチェック（server/todos.php）と同じ条件
+function isValidDue(s) {
+  if (typeof s !== "string") return false;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/);
+  if (!m) return false;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3]) return false;
+  return m[4] === undefined || (+m[4] < 24 && +m[5] < 60);
+}
+
+const toMillis = (v) => {
+  const n = Math.trunc(Number(v));
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
+// 以前の形式（text のみ、優先度4段階など）やバックアップファイルのデータも読めるように変換する
 function normalize(t, i = 0) {
   if (!t || typeof t !== "object") return null;
-  const title = String(t.title ?? t.text ?? "").trim();
+  const title = String(t.title ?? t.text ?? "").slice(0, 100).trim();
   if (!title) return null;
   const p = Number(t.priority);
-  const validDue = typeof t.due === "string" && /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(t.due);
   return {
-    id: String(t.id || newId()),
+    id: ID_RE.test(String(t.id ?? "")) ? String(t.id) : newId(),
     title,
-    detail: String(t.detail ?? ""),
-    due: validDue ? t.due : "",
+    detail: String(t.detail ?? "").slice(0, 1000),
+    due: isValidDue(t.due) ? t.due : "",
     priority: p === 1 || p === 2 ? PRIORITY_HIGH : PRIORITY_NONE,
     done: !!t.done,
-    createdAt: Number(t.createdAt) || i,
-    completedAt: Number(t.completedAt) || null,
+    createdAt: toMillis(t.createdAt) || i,
+    completedAt: toMillis(t.completedAt) || null,
   };
 }
 
-function loadTodos() {
+/* ===== サーバーとのやり取り ===== */
+
+async function api(method, body) {
+  const res = await fetch(API_URL, {
+    method,
+    cache: "no-store",
+    headers: body ? { "Content-Type": "application/json", "X-Requested-With": "todo-app" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
   try {
-    const data = JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
-    return Array.isArray(data) ? data.map(normalize).filter(Boolean) : [];
+    data = await res.json();
   } catch {
-    return [];
+    // JSONでない応答（サーバーの設定ミスなど）
+  }
+  if (!res.ok || !data) throw new Error(data?.error || `サーバーエラー（${res.status}）`);
+  return data;
+}
+
+function setSyncStatus(state, message = "") {
+  syncStatus = state;
+  const labels = { loading: "読み込み中…", saving: "保存中…", ok: "サーバーに保存済み", error: message || "保存できませんでした" };
+  syncEl.textContent = labels[state];
+  syncEl.dataset.state = state;
+}
+
+// サーバーから一覧を読み込む。quiet=true は定期的な読み直し（失敗しても表示中のデータは残す）
+async function loadFromServer({ quiet = false } = {}) {
+  try {
+    const data = await api("GET");
+    if (quiet && !canRefresh()) return; // 読み込み中に操作が始まったら、その操作を優先する
+    todos = (data.todos || []).map(normalize).filter(Boolean);
+    synced = new Map(todos.map((t) => [t.id, JSON.stringify(t)]));
+    loadState = "ok";
+    setSyncStatus("ok");
+  } catch (e) {
+    if (!quiet) loadState = "error";
+    setSyncStatus("error", "サーバーに接続できません");
+  }
+  render();
+}
+
+// 変更を保存する。前回保存した内容との差分（追加・変更・削除）をまとめて送る
+function save() {
+  dirty = true;
+  if (!syncing) syncing = runSync();
+  return syncing;
+}
+
+async function runSync() {
+  clearTimeout(retryTimer);
+  const hadError = syncStatus === "error";
+  setSyncStatus("saving");
+  try {
+    while (dirty) {
+      dirty = false;
+      const current = new Map(todos.map((t) => [t.id, JSON.stringify(t)]));
+      const upserts = [];
+      for (const [id, json] of current) {
+        if (synced.get(id) !== json) upserts.push(JSON.parse(json));
+      }
+      const deletes = [...synced.keys()].filter((id) => !current.has(id));
+      if (!upserts.length && !deletes.length) continue;
+      await api("POST", { upserts, deletes });
+      for (const t of upserts) synced.set(t.id, JSON.stringify(t));
+      for (const id of deletes) synced.delete(id);
+    }
+    setSyncStatus("ok");
+  } catch (e) {
+    dirty = true;
+    setSyncStatus("error", "保存できませんでした（自動で再試行します）");
+    if (!hadError) showToast(`保存できませんでした：${e.message}`);
+    retryTimer = setTimeout(save, RETRY_MS);
+  } finally {
+    syncing = null;
   }
 }
 
-function save() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(todos));
+// 他の機器での変更を取り込んでよい状態か（操作中・保存待ち・「元に戻す」表示中は読み直さない）
+function canRefresh() {
+  return loadState !== "loading" && !syncing && !dirty && editingId === null && toast.hidden &&
+    !listArea.contains(document.activeElement);
 }
 
 function loadPrefs() {
@@ -300,7 +397,13 @@ function createEmpty(view, doneCount) {
   box.innerHTML = search ? ICON.search : ICON.done;
   let msg = "タスクはありません";
   let small = "上の入力欄からタスクを追加しましょう";
-  if (search) {
+  if (loadState === "loading" && !search) {
+    msg = "読み込み中…";
+    small = "サーバーからタスクを読み込んでいます";
+  } else if (loadState === "error" && !search) {
+    msg = "サーバーに接続できません";
+    small = "Apacheが動いているか確認し、ページを再読み込みしてください";
+  } else if (search) {
     msg = "一致するタスクはありません";
     small = "別のキーワードで検索してください";
   } else if (doneCount) {
@@ -716,11 +819,29 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// 期限切れの表示や日付の切り替わりを反映するため、1分ごとに再描画する（入力中は除く）
+// 1分ごとに、サーバーから読み直して他の機器での変更を取り込む（期限切れの表示も更新される）
 setInterval(() => {
-  if (editingId === null && !listArea.contains(document.activeElement)) render();
+  if (document.visibilityState === "visible" && canRefresh()) {
+    loadFromServer({ quiet: true });
+  } else if (editingId === null && !listArea.contains(document.activeElement)) {
+    render();
+  }
 }, 60 * 1000);
+
+// 別のタブやアプリから戻ってきたときも読み直す
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && canRefresh()) loadFromServer({ quiet: true });
+});
+
+// 保存が終わる前にページを閉じようとしたら確認する
+window.addEventListener("beforeunload", (e) => {
+  if (dirty || syncing) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 
 applyTheme();
 resetAddForm();
 render();
+const ready = loadFromServer();
