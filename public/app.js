@@ -11,7 +11,7 @@ const PRIORITY_HIGH = 1;
 const PRIORITY_NONE = 4;
 const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
 const VIEWS = {
-  today: { title: "今日" },
+  today: { title: "今日", sub: "期限が今日までのタスク" },
   upcoming: { title: "予定", sub: "期限が設定されたタスク" },
   important: { title: "重要", sub: "優先度が「高」のタスク" },
   all: { title: "すべて", sub: "すべてのタスク" },
@@ -45,6 +45,8 @@ const toastUndo = $("toast-undo");
 const themeLabel = $("theme-label");
 const importInput = $("import-input");
 const syncEl = $("sync-status");
+const todayDate = $("today-date");
+const themeColorMeta = document.querySelector('meta[name="theme-color"]');
 
 let todos = [];
 let prefs = loadPrefs();
@@ -314,7 +316,7 @@ function groupTasks(tasks, view) {
     const d = dueDate(t);
     if (d < td) put("0", "期限切れ", t, "overdue");
     else if (view === "upcoming") {
-      const title = d === td ? `今日 · ${fullDate(d)}` : d === tm ? `明日 · ${fullDate(d)}` : fullDate(d);
+      const title = d === td ? `今日　${fullDate(d)}` : d === tm ? `明日　${fullDate(d)}` : fullDate(d);
       put(d, title, t);
     } else if (d === td) put("1", "今日", t);
     else if (d === tm) put("2", "明日", t);
@@ -349,8 +351,10 @@ function render() {
     viewSub.textContent = `「${search}」を含むタスク`;
   } else {
     viewTitle.textContent = VIEWS[view].title;
-    viewSub.textContent = view === "today" ? `${new Date().getFullYear()}年${fullDate(today()).replace(/^\d+年/, "")}` : VIEWS[view].sub;
+    viewSub.textContent = VIEWS[view].sub;
   }
+  const now = new Date();
+  todayDate.textContent = `${now.getFullYear()}.${pad(now.getMonth() + 1)}.${pad(now.getDate())} (${WEEK[now.getDay()]})`;
 
   const scope = todos.filter((t) => (search ? matches(t, search) : inView(t, view)));
   const active = scope.filter((t) => !t.done).sort(compare);
@@ -408,7 +412,7 @@ function createEmpty(view, doneCount) {
     small = "別のキーワードで検索してください";
   } else if (doneCount) {
     msg = view === "today" ? "今日のタスクはすべて完了しました" : "すべて完了しました";
-    small = "おつかれさまでした";
+    small = "新しいタスクは上の欄から追加できます";
   } else if (view === "today") {
     msg = "今日が期限のタスクはありません";
   } else if (view === "upcoming") {
@@ -757,6 +761,7 @@ const darkMedia = matchMedia("(prefers-color-scheme: dark)");
 function applyTheme() {
   const dark = prefs.theme === "dark" || (prefs.theme === "auto" && darkMedia.matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
+  themeColorMeta.content = getComputedStyle(document.documentElement).getPropertyValue("--paper").trim();
   themeLabel.textContent = THEMES[prefs.theme];
 }
 

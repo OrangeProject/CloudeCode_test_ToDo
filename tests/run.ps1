@@ -8,12 +8,16 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $env:TEMP "todo-test"   # スクリーンショットやブラウザのプロファイルの置き場所
 New-Item -ItemType Directory -Force $out | Out-Null
+# 前回のキャッシュが残っていると、更新前のCSSやJSで表示されてしまうので、プロファイルを毎回作り直す
+try { Remove-Item -Recurse -Force "$out\edge-profile" -ErrorAction Stop } catch {}
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 
 # テスト用ページを本物の index.html から作る（/__kit/test.html として配信される）
 $html = [IO.File]::ReadAllText("$root\public\index.html", [Text.Encoding]::UTF8)
-$html = $html.Replace('href="style.css"', 'href="/__test/style.css"')
-$html = $html.Replace('<script src="app.js"></script>', '<script src="/__kit/seed.js"></script>')
+# style.css と app.js には ?v=日付 のバージョン番号が付いている（キャッシュ対策）
+$html = $html -replace 'href="style\.css(\?[^"]*)?"', 'href="/__test/style.css"'
+$html = $html -replace '<script src="app\.js(\?[^"]*)?"></script>', '<script src="/__kit/seed.js"></script>'
+if ($html -notmatch '/__test/style\.css' -or $html -notmatch '/__kit/seed\.js') { throw "index.html の style.css / app.js の読み込み行が見つかりません" }
 [IO.File]::WriteAllText("$PSScriptRoot\test.html", $html, (New-Object Text.UTF8Encoding $false))
 
 function Invoke-Edge([string[]]$extra) {

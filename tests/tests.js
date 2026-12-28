@@ -124,7 +124,7 @@
     }));
     nav("upcoming");
     const ug = groupNames();
-    ok("予定ビュー：期限切れ→日付ごとのグループ", ug[0] === "期限切れ" && ug[1].startsWith("今日 · "), ug.join(","));
+    ok("予定ビュー：期限切れ→日付ごとのグループ", ug[0] === "期限切れ" && ug[1].startsWith("今日　"), ug.join(","));
     ok("予定ビュー：期限なしは出ない", !titles().includes("期限なしのタスク"));
     nav("important");
     ok("重要ビュー：優先度「高」のタスクだけ", titles().length > 0 && titles().every((x) => todos.find((y) => y.title === x).priority === 1));
